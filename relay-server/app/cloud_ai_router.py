@@ -51,6 +51,96 @@ _DISCOVERED_MODELS_CACHE: list[str] = []
 _TTL_CACHE: dict[str, tuple[float, Any]] = {}
 _TTL_CACHE_MAX = 256
 
+_VALID_ROUTER_MODES = ("auto", "force_groq", "force_gemini", "force_openrouter")
+_ROUTER_MODE: str = "auto"
+_PROVIDER_HEALTH: dict[str, dict[str, Any]] = {
+    "groq": {"calls": 0, "errors": 0, "rate_limits": 0, "status": "ready", "last_model": "", "last_error": "", "last_used_at": 0.0},
+    "gemini": {"calls": 0, "errors": 0, "rate_limits": 0, "status": "ready", "last_model": "", "last_error": "", "last_used_at": 0.0},
+    "openrouter": {"calls": 0, "errors": 0, "rate_limits": 0, "status": "ready", "last_model": "", "last_error": "", "last_used_at": 0.0},
+    "cloudflare": {"calls": 0, "errors": 0, "rate_limits": 0, "status": "ready", "last_model": "", "last_error": "", "last_used_at": 0.0},
+}
+
+
+def _record_provider_event(provider: str, *, ok: bool, model: str = "", error: str = "") -> None:
+    entry = _PROVIDER_HEALTH.get(provider)
+    if entry is None:
+        return
+    now = time.time()
+    entry["last_used_at"] = now
+    if ok:
+        entry["calls"] = int(entry.get("calls", 0)) + 1
+        entry["status"] = "ready"
+        entry["last_error"] = ""
+        if model:
+            entry["last_model"] = model
+    else:
+        entry["errors"] = int(entry.get("errors", 0)) + 1
+        err_l = (error or "").lower()
+        if "429" in err_l or "quota" in err_l or "rate" in err_l or "limit" in err_l:
+            entry["rate_limits"] = int(entry.get("rate_limits", 0)) + 1
+            entry["status"] = "rate_limited"
+        else:
+            entry["status"] = "warning"
+        entry["last_error"] = (error or "")[:180]
+
+
+def set_router_mode(mode: str) -> str:
+    global _ROUTER_MODE
+    cleaned = (mode or "auto").strip().lower()
+    if cleaned not in _VALID_ROUTER_MODES:
+        cleaned = "auto"
+    _ROUTER_MODE = cleaned
+    return _ROUTER_MODE
+
+
+def get_router_health() -> dict[str, Any]:
+    groq_ok = bool((os.getenv("GROQ_API_KEY") or "").strip())
+    openrouter_ok = bool((os.getenv("OPENROUTER_API_KEY") or "").strip())
+    cf_ok = bool((os.getenv("CF_ACCOUNT_ID") or "").strip() and (os.getenv("CF_API_TOKEN") or "").strip())
+    el_ok = bool((os.getenv("ELEVENLABS_API_KEY") or "").strip())
+    hf_ok = bool((os.getenv("HF_API_TOKEN") or os.getenv("HUGGINGFACE_API_KEY") or "").strip())
+
+    # Count server-side Gemini keys from GEMINI_API_KEY / GEMINI_API_KEYS / GEMINI_API_KEY_1..10
+    gem_keys: set[str] = set()
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = (os.getenv(env_name) or "").strip()
+        if val:
+            gem_keys.add(val)
+    raw_multi = (os.getenv("GEMINI_API_KEYS") or "").strip()
+    if raw_multi:
+        for part in re.split(r"[\s,;]+", raw_multi):
+            if part.strip():
+                gem_keys.add(part.strip())
+    for idx in range(1, 11):
+        val = (os.getenv(f"GEMINI_API_KEY_{idx}") or "").strip()
+        if val:
+            gem_keys.add(val)
+
+    configured_map = {
+        "groq": groq_ok,
+        "gemini": len(gem_keys) > 0,
+        "openrouter": openrouter_ok,
+        "cloudflare": cf_ok,
+    }
+    providers_out: dict[str, dict[str, Any]] = {}
+    for name, info in _PROVIDER_HEALTH.items():
+        cfg = configured_map.get(name, False)
+        status = info["status"] if cfg else "unconfigured"
+        providers_out[name] = {
+            **info,
+            "configured": cfg,
+            "status": status,
+        }
+
+    return {
+        "ok": True,
+        "mode": _ROUTER_MODE,
+        "gemini_pool_size": len(gem_keys),
+        "elevenlabs_configured": el_ok,
+        "hf_video_configured": hf_ok,
+        "providers": providers_out,
+    }
+
 DELEGATE_LOCAL_TOKEN = "[[DELEGATE_LOCAL_LAPTOP]]"
 
 _URL_RE = re.compile(r"https?://[^\s<>()\"']+", re.IGNORECASE)
@@ -1197,15 +1287,22 @@ def _call_smart_cloud_chat_sync(
     user_payload_text = f"{prompt}{w2_block}{ext_context}"
     temp = 0.4 if tier == "fast" else 0.25
 
-    # 4-Layer Free-Quota Smart Provider Chain:
-    # - fast & balanced: Groq -> Gemini -> OpenRouter (:free) -> Cloudflare Workers AI
-    # - heavy (>5500 chars / deep): Gemini -> Groq -> OpenRouter (:free) -> Cloudflare Workers AI
+    # 4-Layer Free-Quota Smart Provider Chain with live Router Mode override:
+    # - auto: fast/balanced -> Groq first, heavy (>5500 chars) -> Gemini first
+    # - force_groq / force_gemini / force_openrouter: user-selected priority
     prefer_gemini = (tier == "heavy") or (len(user_payload_text) > 5500)
-    provider_order = (
-        ["gemini", "groq", "openrouter", "cloudflare"]
-        if prefer_gemini
-        else ["groq", "gemini", "openrouter", "cloudflare"]
-    )
+    if _ROUTER_MODE == "force_groq":
+        provider_order = ["groq", "gemini", "openrouter", "cloudflare"]
+    elif _ROUTER_MODE == "force_gemini":
+        provider_order = ["gemini", "groq", "openrouter", "cloudflare"]
+    elif _ROUTER_MODE == "force_openrouter":
+        provider_order = ["openrouter", "groq", "gemini", "cloudflare"]
+    else:
+        provider_order = (
+            ["gemini", "groq", "openrouter", "cloudflare"]
+            if prefer_gemini
+            else ["groq", "gemini", "openrouter", "cloudflare"]
+        )
 
     reply = ""
     used_provider = ""
@@ -1224,9 +1321,11 @@ def _call_smart_cloud_chat_sync(
                 temperature=temp,
             )
             if r:
+                _record_provider_event("groq", ok=True, model=m)
                 reply, used_provider, used_model = r, "groq", m
                 break
             if err:
+                _record_provider_event("groq", ok=False, error=err)
                 errors.append(f"Groq: {err}")
 
         elif prov == "gemini" and gemini_pool:
@@ -1239,9 +1338,11 @@ def _call_smart_cloud_chat_sync(
                 temperature=temp,
             )
             if r:
+                _record_provider_event("gemini", ok=True, model=m)
                 reply, used_provider, used_model = r, "gemini", m
                 break
             if err:
+                _record_provider_event("gemini", ok=False, error=err)
                 errors.append(f"Gemini: {err}")
 
         elif prov == "openrouter" and openrouter_key:
@@ -1256,9 +1357,11 @@ def _call_smart_cloud_chat_sync(
                 extra_headers={"X-Title": "WannFlow AI"},
             )
             if r:
+                _record_provider_event("openrouter", ok=True, model=m)
                 reply, used_provider, used_model = r, "openrouter", m
                 break
             if err:
+                _record_provider_event("openrouter", ok=False, error=err)
                 errors.append(f"OpenRouter: {err}")
 
         elif prov == "cloudflare" and cf_account and cf_token:
@@ -1285,9 +1388,11 @@ def _call_smart_cloud_chat_sync(
                     cf_body = json.loads(resp.read().decode("utf-8", errors="replace"))
                 cf_res = ((cf_body.get("result") or {}).get("response") or "").strip()
                 if cf_res:
+                    _record_provider_event("cloudflare", ok=True, model=cf_model)
                     reply, used_provider, used_model = cf_res, "cloudflare", cf_model
                     break
             except Exception as exc:
+                _record_provider_event("cloudflare", ok=False, error=str(exc))
                 errors.append(f"Cloudflare: {exc}")
 
     if not reply:

@@ -745,6 +745,100 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
         return JSONResponse({"ok": delete_skill(claims.device_id, skill_id)})
 
+    @application.get("/api/v1/cloud/router-health", tags=["cloud_ai"])
+    async def get_cloud_router_health(
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _require_mobile_claims(authorization)
+        from app.cloud_ai_router import get_router_health
+
+        return JSONResponse(get_router_health())
+
+    @application.post("/api/v1/cloud/router-mode", tags=["cloud_ai"])
+    async def update_cloud_router_mode(
+        authorization: str | None = Header(default=None),
+        body: dict = Body(...),
+    ) -> JSONResponse:
+        _require_mobile_claims(authorization)
+        from app.cloud_ai_router import get_router_health, set_router_mode
+
+        mode = str(body.get("mode") or "auto").strip().lower()
+        applied = set_router_mode(mode)
+        health = get_router_health()
+        health["applied_mode"] = applied
+        return JSONResponse(health)
+
+    @application.post("/api/v1/cloud/video", tags=["cloud_ai"])
+    async def generate_cloud_video(
+        authorization: str | None = Header(default=None),
+        body: dict = Body(...),
+    ) -> JSONResponse:
+        """Cloud Text-to-Video hook via optional HF_API_TOKEN (Hugging Face Inference)."""
+        import base64 as _b64
+        import urllib.error as _uerr
+        import urllib.request as _ureq
+
+        _require_mobile_claims(authorization)
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Prompt video tidak boleh kosong.")
+
+        hf_token = (os.getenv("HF_API_TOKEN") or os.getenv("HUGGINGFACE_API_KEY") or "").strip()
+        if not hf_token:
+            return JSONResponse({
+                "ok": False,
+                "configured": False,
+                "message": (
+                    "Generator Video Cloud belum diaktifkan. Tambahkan variabel HF_API_TOKEN "
+                    "(gratis dari huggingface.co/settings/tokens) di Railway Variables."
+                ),
+            })
+
+        model_id = (os.getenv("HF_VIDEO_MODEL") or "Wan-AI/Wan2.1-T2V-1.3B").strip()
+        url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
+        payload = json.dumps({"inputs": prompt[:400]}).encode("utf-8")
+
+        def _invoke_hf_video() -> tuple[bytes | None, str]:
+            req = _ureq.Request(
+                url,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {hf_token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with _ureq.urlopen(req, timeout=90) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    data = resp.read()
+                    if "video" in ctype or data[:4] in (b"\x00\x00\x00\x18", b"\x00\x00\x00\x1c", b"\x00\x00\x00 "):
+                        return data, ""
+                    return None, data.decode("utf-8", errors="replace")[:260]
+            except _uerr.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:220]
+                return None, f"HTTP {exc.code}: {detail}"
+            except Exception as exc:
+                return None, str(exc)
+
+        video_bytes, err = await asyncio.to_thread(_invoke_hf_video)
+        if not video_bytes:
+            return JSONResponse({
+                "ok": False,
+                "configured": True,
+                "model": model_id,
+                "message": f"Render video sedang antre atau gagal ({err}). Coba lagi beberapa detik.",
+            })
+
+        return JSONResponse({
+            "ok": True,
+            "configured": True,
+            "model": model_id,
+            "mime_type": "video/mp4",
+            "video_base64": _b64.b64encode(video_bytes).decode("ascii"),
+            "size_bytes": len(video_bytes),
+        })
+
     @application.get("/api/v1/cloud/docs/{doc_id}/download", tags=["cloud_ai"])
     async def download_cloud_document(doc_id: str):
         """Serve a cloud-generated .pdf or .docx document for mobile download."""
