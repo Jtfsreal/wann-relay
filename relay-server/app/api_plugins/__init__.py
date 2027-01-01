@@ -93,4 +93,12 @@ def gather_wave2_plugins_sync(prompt: str) -> tuple[list[str], list[str], list[d
         except Exception:
             continue
 
+    # 3. Wave 3 Pro Extensions (GitHub works public; others auto-activate when env vars are set)
+    from app.api_plugins.pro_extensions import gather_wave3_pro_plugins_sync
+
+    w3_sec, w3_prov, w3_media = gather_wave3_pro_plugins_sync(prompt)
+    sections.extend(w3_sec)
+    providers.extend(w3_prov)
+    media_cards.extend(w3_media)
+
     return sections, providers, media_cards
