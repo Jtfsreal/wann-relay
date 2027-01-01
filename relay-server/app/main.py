@@ -635,6 +635,21 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             )
         return JSONResponse(result)
 
+    @application.get("/api/v1/cloud/docs/{doc_id}/download", tags=["cloud_ai"])
+    async def download_cloud_document(doc_id: str):
+        """Serve a cloud-generated .pdf or .docx document for mobile download."""
+        from app.cloud_doc_generator import resolve_cloud_document
+
+        resolved = resolve_cloud_document(doc_id)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="Dokumen tidak ditemukan atau sudah kedaluwarsa.")
+        file_path, filename, media_type = resolved
+        return FileResponse(
+            path=str(file_path),
+            filename=filename,
+            media_type=media_type,
+        )
+
     # -----------------------------------------------------------------------
     # WebSocket Relay Endpoints
     # -----------------------------------------------------------------------
