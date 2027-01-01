@@ -1147,8 +1147,10 @@ def _call_smart_cloud_chat_sync(
 
     groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
     openrouter_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    cf_account = (os.getenv("CF_ACCOUNT_ID") or "").strip()
+    cf_token = (os.getenv("CF_API_TOKEN") or "").strip()
 
-    if not gemini_pool and not groq_key and not openrouter_key:
+    if not gemini_pool and not groq_key and not openrouter_key and not (cf_account and cf_token):
         return {
             "ok": False,
             "requires_local": False,
@@ -1195,12 +1197,14 @@ def _call_smart_cloud_chat_sync(
     user_payload_text = f"{prompt}{w2_block}{ext_context}"
     temp = 0.4 if tier == "fast" else 0.25
 
-    # Smart Provider Chain to maximize Gemini quota savings:
-    # - fast & balanced (short/medium): Groq FIRST -> Gemini -> OpenRouter (:free)
-    # - heavy (or very long context > 5500 chars): Gemini FIRST -> Groq -> OpenRouter (:free)
+    # 4-Layer Free-Quota Smart Provider Chain:
+    # - fast & balanced: Groq -> Gemini -> OpenRouter (:free) -> Cloudflare Workers AI
+    # - heavy (>5500 chars / deep): Gemini -> Groq -> OpenRouter (:free) -> Cloudflare Workers AI
     prefer_gemini = (tier == "heavy") or (len(user_payload_text) > 5500)
     provider_order = (
-        ["gemini", "groq", "openrouter"] if prefer_gemini else ["groq", "gemini", "openrouter"]
+        ["gemini", "groq", "openrouter", "cloudflare"]
+        if prefer_gemini
+        else ["groq", "gemini", "openrouter", "cloudflare"]
     )
 
     reply = ""
@@ -1256,6 +1260,35 @@ def _call_smart_cloud_chat_sync(
                 break
             if err:
                 errors.append(f"OpenRouter: {err}")
+
+        elif prov == "cloudflare" and cf_account and cf_token:
+            try:
+                cf_model = "@cf/meta/llama-3.1-8b-instruct"
+                cf_url = f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/run/{cf_model}"
+                cf_msgs = [{"role": "system", "content": sys_text}]
+                for turn in history[-6:]:
+                    cf_role = "user" if turn.get("role") == "user" else "assistant"
+                    txt = str(turn.get("text") or "").strip()
+                    if txt:
+                        cf_msgs.append({"role": cf_role, "content": txt[:1400]})
+                cf_msgs.append({"role": "user", "content": user_payload_text})
+                cf_req = urllib.request.Request(
+                    cf_url,
+                    data=json.dumps({"messages": cf_msgs, "max_tokens": 2048}).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {cf_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(cf_req, timeout=35) as resp:
+                    cf_body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                cf_res = ((cf_body.get("result") or {}).get("response") or "").strip()
+                if cf_res:
+                    reply, used_provider, used_model = cf_res, "cloudflare", cf_model
+                    break
+            except Exception as exc:
+                errors.append(f"Cloudflare: {exc}")
 
     if not reply:
         return {

@@ -101,4 +101,11 @@ def gather_wave2_plugins_sync(prompt: str) -> tuple[list[str], list[str], list[d
     providers.extend(w3_prov)
     media_cards.extend(w3_media)
 
+    # 4. Wave 4 Productivity & Curated Daily-Life Extras
+    from app.api_plugins.productivity_extras import gather_wave4_plugins_sync
+
+    w4_sec, w4_prov = gather_wave4_plugins_sync(prompt)
+    sections.extend(w4_sec)
+    providers.extend(w4_prov)
+
     return sections, providers, media_cards
