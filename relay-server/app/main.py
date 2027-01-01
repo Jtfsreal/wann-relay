@@ -182,53 +182,195 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         )
 
     # -----------------------------------------------------------------------
-    # Self-Hosted Tailscale OTA Auto-Update Endpoints (APK)
+    # Self-Hosted & Cloud OTA Auto-Update Endpoints (APK + Supabase Storage)
     # -----------------------------------------------------------------------
     _apk_hash_cache: dict[str, tuple[int, int, str]] = {}
+    _ota_dir = Path("/data/ota") if Path("/data").exists() else Path("./data/ota")
+    _ota_apk_path = _ota_dir / "wann-jarvis-latest.apk"
+    _ota_meta_path = _ota_dir / "version.json"
+    _ota_bucket = "wann-releases"
+
+    def _supabase_ota_creds() -> tuple[str, str]:
+        import os as _os
+        url = (_os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+        key = (
+            _os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+            or _os.getenv("SUPABASE_SECRET_KEY")
+            or _os.getenv("SUPABASE_KEY")
+            or ""
+        ).strip()
+        return url, key
+
+    def _supabase_ota_upload_sync(apk_bytes: bytes, meta: dict) -> bool:
+        import json as _json
+        import urllib.error as _uerr
+        import urllib.request as _ureq
+
+        sb_url, sb_key = _supabase_ota_creds()
+        if not sb_url or not sb_key:
+            return False
+        headers_base = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}"}
+        # Ensure public bucket exists (ignore 409/400 already exists)
+        try:
+            req_b = _ureq.Request(
+                f"{sb_url}/storage/v1/bucket",
+                data=_json.dumps({"id": _ota_bucket, "name": _ota_bucket, "public": True}).encode("utf-8"),
+                headers={**headers_base, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with _ureq.urlopen(req_b, timeout=15):
+                pass
+        except Exception:
+            pass
+        # Upload APK binary (upsert)
+        try:
+            req_apk = _ureq.Request(
+                f"{sb_url}/storage/v1/object/{_ota_bucket}/wann-jarvis-latest.apk",
+                data=apk_bytes,
+                headers={
+                    **headers_base,
+                    "Content-Type": "application/vnd.android.package-archive",
+                    "x-upsert": "true",
+                },
+                method="POST",
+            )
+            with _ureq.urlopen(req_apk, timeout=120):
+                pass
+            req_meta = _ureq.Request(
+                f"{sb_url}/storage/v1/object/{_ota_bucket}/version.json",
+                data=_json.dumps(meta).encode("utf-8"),
+                headers={
+                    **headers_base,
+                    "Content-Type": "application/json",
+                    "x-upsert": "true",
+                },
+                method="POST",
+            )
+            with _ureq.urlopen(req_meta, timeout=20):
+                pass
+            return True
+        except Exception:
+            return False
+
+    def _supabase_ota_fetch_meta_sync() -> dict | None:
+        import json as _json
+        import urllib.request as _ureq
+
+        sb_url, _ = _supabase_ota_creds()
+        if not sb_url:
+            return None
+        try:
+            req = _ureq.Request(
+                f"{sb_url}/storage/v1/object/public/{_ota_bucket}/version.json?t={int(time.time())}",
+                method="GET",
+            )
+            with _ureq.urlopen(req, timeout=10) as resp:
+                data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) and data.get("available") else None
+        except Exception:
+            return None
+
+    def _supabase_ota_download_apk_sync(dest: Path) -> bool:
+        import urllib.request as _ureq
+
+        sb_url, _ = _supabase_ota_creds()
+        if not sb_url:
+            return False
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            req = _ureq.Request(
+                f"{sb_url}/storage/v1/object/public/{_ota_bucket}/wann-jarvis-latest.apk",
+                method="GET",
+            )
+            with _ureq.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            return dest.is_file() and dest.stat().st_size > 100_000
+        except Exception:
+            return False
 
     def _resolve_latest_apk_path() -> Path:
+        if _ota_apk_path.is_file() and _ota_apk_path.stat().st_size > 100_000:
+            return _ota_apk_path
         repo_root = Path(__file__).resolve().parents[2]
         apk_dir = repo_root / "mobile-app" / "build" / "app" / "outputs" / "flutter-apk"
         arm64_apk = apk_dir / "app-arm64-v8a-release.apk"
         fat_apk = apk_dir / "app-release.apk"
         candidates = [p for p in (arm64_apk, fat_apk) if p.is_file()]
         if not candidates:
-            return arm64_apk
-        # Pick the newest built APK (if both built at same time, prefer smaller arm64)
+            return _ota_apk_path
         candidates.sort(key=lambda p: (p.stat().st_mtime_ns, p == arm64_apk), reverse=True)
         return candidates[0]
+
+    @application.post("/api/v1/app/upload", tags=["ota"])
+    async def upload_latest_apk(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        """Upload newly built APK from laptop so mobile app can OTA-update 1-tap from Cloud."""
+        import json as _json
+
+        _require_mobile_claims(authorization)
+        apk_bytes = await request.body()
+        if len(apk_bytes) < 100_000:
+            raise HTTPException(status_code=400, detail="File APK tidak valid atau terlalu kecil.")
+        digest = hashlib.sha256(apk_bytes).hexdigest()
+        now_ts = int(time.time())
+        meta = {
+            "available": True,
+            "sha256": digest,
+            "size_bytes": len(apk_bytes),
+            "updated_at": now_ts,
+            "download_url": "/api/v1/app/latest.apk",
+        }
+        _ota_dir.mkdir(parents=True, exist_ok=True)
+        _ota_apk_path.write_bytes(apk_bytes)
+        _ota_meta_path.write_text(_json.dumps(meta), encoding="utf-8")
+        _apk_hash_cache["apk"] = (_ota_apk_path.stat().st_mtime_ns, len(apk_bytes), digest)
+        synced_cloud = await anyio.to_thread.run_sync(_supabase_ota_upload_sync, apk_bytes, meta)
+        return JSONResponse({**meta, "supabase_storage_synced": synced_cloud})
 
     @application.get("/api/v1/app/version", tags=["ota"])
     async def get_app_version() -> JSONResponse:
         apk_path = _resolve_latest_apk_path()
-        if not apk_path.is_file():
-            return JSONResponse({"available": False, "sha256": "", "size_bytes": 0})
-        stat = apk_path.stat()
-        cached = _apk_hash_cache.get("apk")
-        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-            digest = cached[2]
-        else:
-            h = hashlib.sha256()
-            with apk_path.open("rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
-            _apk_hash_cache["apk"] = (stat.st_mtime_ns, stat.st_size, digest)
-        return JSONResponse(
-            {
-                "available": True,
-                "sha256": digest,
-                "size_bytes": stat.st_size,
-                "updated_at": int(stat.st_mtime),
-                "download_url": "/api/v1/app/latest.apk",
-            }
-        )
+        if apk_path.is_file():
+            stat = apk_path.stat()
+            cached = _apk_hash_cache.get("apk")
+            if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                digest = cached[2]
+            else:
+                h = hashlib.sha256()
+                with apk_path.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(chunk)
+                digest = h.hexdigest()
+                _apk_hash_cache["apk"] = (stat.st_mtime_ns, stat.st_size, digest)
+            return JSONResponse(
+                {
+                    "available": True,
+                    "sha256": digest,
+                    "size_bytes": stat.st_size,
+                    "updated_at": int(stat.st_mtime),
+                    "download_url": "/api/v1/app/latest.apk",
+                }
+            )
+        sb_meta = await anyio.to_thread.run_sync(_supabase_ota_fetch_meta_sync)
+        if sb_meta:
+            return JSONResponse(sb_meta)
+        return JSONResponse({"available": False, "sha256": "", "size_bytes": 0})
 
     @application.get("/api/v1/app/latest.apk", tags=["ota"])
     async def download_latest_apk() -> FileResponse:
         apk_path = _resolve_latest_apk_path()
         if not apk_path.is_file():
-            raise HTTPException(status_code=404, detail="APK release belum tersedia di laptop.")
+            ok = await anyio.to_thread.run_sync(_supabase_ota_download_apk_sync, _ota_apk_path)
+            if ok:
+                apk_path = _ota_apk_path
+        if not apk_path.is_file():
+            raise HTTPException(status_code=404, detail="APK release belum tersedia di cloud.")
         return FileResponse(
             path=str(apk_path),
             media_type="application/vnd.android.package-archive",
