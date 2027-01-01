@@ -457,12 +457,20 @@ def _call_gemini_cloud_chat_sync(
             "execution": "cloud",
         }
 
+    thinking_steps: list[str] = [
+        "Memahami maksud pertanyaan & konteks waktu saat ini",
+    ]
     # Fetch external web context via Tavily / Firecrawl (with free DDG / Jina fallback)
     # so Gemini free-tier never hits HTTP 429 from native google_search grounding!
     web_context_block, search_provider = _gather_external_web_context_sync(
         prompt,
         use_web_search=use_web_search,
     )
+    if search_provider:
+        if "Firecrawl" in search_provider or "Jina" in search_provider:
+            thinking_steps.append(f"TOOL:Membaca isi halaman web lewat {search_provider}")
+        if "Tavily" in search_provider or "DuckDuckGo" in search_provider:
+            thinking_steps.append(f"TOOL:Mencari info terbaru di internet lewat {search_provider}")
 
     sys_text = (
         CLOUD_PERSONA_PROMPTS.get(persona, CLOUD_PERSONA_PROMPTS["jarvis"])
@@ -522,6 +530,7 @@ def _call_gemini_cloud_chat_sync(
                     reply = "\n".join(t for t in texts if t).strip()
                     if reply:
                         if DELEGATE_LOCAL_TOKEN in reply:
+                            thinking_steps.append("TOOL:Meneruskan perintah ke Laptop Agent Windows")
                             return {
                                 "ok": True,
                                 "requires_local": True,
@@ -530,7 +539,10 @@ def _call_gemini_cloud_chat_sync(
                                 "model": model_name,
                                 "execution": "local_required",
                                 "reason": "AI mendeteksi perintah aksi langsung di laptop Windows",
+                                "thinking_steps": thinking_steps,
                             }
+                        tier_label = "cepat" if tier == "fast" else ("mendalam" if tier == "heavy" else "seimbang")
+                        thinking_steps.append(f"Menyusun jawaban ({tier_label})")
                         return {
                             "ok": True,
                             "requires_local": False,
@@ -539,6 +551,7 @@ def _call_gemini_cloud_chat_sync(
                             "model": model_name,
                             "execution": "cloud",
                             "search_provider": search_provider,
+                            "thinking_steps": thinking_steps,
                         }
             except urllib.error.HTTPError as exc:
                 err_txt = exc.read().decode("utf-8", errors="replace")[:240]
