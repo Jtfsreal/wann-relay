@@ -239,14 +239,16 @@ def _call_gemini_cloud_chat_sync(
     use_web_search: bool,
 ) -> dict[str, Any]:
     """Execute Smart-Routed Gemini Cloud chat with live clock, Google Search, & semantic handoff."""
-    env_key = (os.getenv("GEMINI_API_KEY") or os.getenv("WANN_CLOUD_GEMINI_KEY") or "").strip()
+    env_raw = (os.getenv("GEMINI_API_KEY") or os.getenv("WANN_CLOUD_GEMINI_KEY") or "").strip()
     pool: list[str] = []
     for k in api_keys:
         cleaned = (k or "").strip()
         if cleaned and cleaned not in pool:
             pool.append(cleaned)
-    if env_key and env_key not in pool:
-        pool.append(env_key)
+    for ek in env_raw.split(","):
+        cleaned = ek.strip()
+        if cleaned and cleaned not in pool:
+            pool.append(cleaned)
 
     if not pool:
         return {
@@ -343,8 +345,8 @@ def _call_gemini_cloud_chat_sync(
                 except urllib.error.HTTPError as exc:
                     err_txt = exc.read().decode("utf-8", errors="replace")[:240]
                     last_err = f"HTTP {exc.code} ({model_name}): {err_txt}"
-                    # If google_search tool caused 400 on this model, retry same model without tools
-                    if exc.code == 400 and with_search:
+                    # If google_search tool caused 400 or free-tier 429 quota, retry same model without search tool
+                    if exc.code in (400, 429) and with_search:
                         continue
                     # On 404 (model unavailable), jump to next model immediately
                     if exc.code == 404:
