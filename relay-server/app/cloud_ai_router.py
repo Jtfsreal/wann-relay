@@ -31,10 +31,52 @@ import urllib.request
 ModelTier = Literal["fast", "balanced", "heavy"]
 
 TIER_MODELS: dict[ModelTier, list[str]] = {
-    "fast": ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash-lite"],
-    "balanced": ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
-    "heavy": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+    "fast": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"],
+    "balanced": ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"],
+    "heavy": ["gemini-3.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
 }
+
+_DISCOVERED_MODELS_CACHE: list[str] = []
+
+
+def _discover_available_gemini_models(api_key: str) -> list[str]:
+    """Auto-discover active generateContent Gemini models if static names ever 404."""
+    if _DISCOVERED_MODELS_CACHE:
+        return list(_DISCOVERED_MODELS_CACHE)
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        found: list[str] = []
+        for item in data.get("models") or []:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name") or "")
+            short = raw_name.split("/")[-1]
+            low = short.lower()
+            if (
+                low.startswith("gemini-")
+                and "embedding" not in low
+                and "tts" not in low
+                and "image" not in low
+                and "audio" not in low
+                and "vision" not in low
+            ):
+                found.append(short)
+        # Prefer newest flash-lite / flash / pro models first
+        found.sort(
+            key=lambda m: (
+                0 if "3.5" in m else (1 if "3." in m else 2),
+                0 if "flash-lite" in m else (1 if "flash" in m else 2),
+                m,
+            )
+        )
+        _DISCOVERED_MODELS_CACHE.extend(found[:6])
+        return list(_DISCOVERED_MODELS_CACHE)
+    except Exception:
+        return []
 
 DELEGATE_LOCAL_TOKEN = "[[DELEGATE_LOCAL_LAPTOP]]"
 
@@ -234,10 +276,18 @@ def _call_gemini_cloud_chat_sync(
             contents.append({"role": role, "parts": [{"text": txt[:2000]}]})
     contents.append({"role": "user", "parts": [{"text": prompt}]})
 
-    models_to_try = TIER_MODELS.get(tier, TIER_MODELS["balanced"])
+    models_to_try = list(TIER_MODELS.get(tier, TIER_MODELS["balanced"]))
+    discovered = _discover_available_gemini_models(pool[0]) if _DISCOVERED_MODELS_CACHE else []
+    for dm in discovered:
+        if dm not in models_to_try:
+            models_to_try.append(dm)
     last_err = ""
+    tried_discovery = bool(_DISCOVERED_MODELS_CACHE)
 
-    for model_name in models_to_try:
+    idx = 0
+    while idx < len(models_to_try):
+        model_name = models_to_try[idx]
+        idx += 1
         for api_key in pool:
             endpoint = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -307,6 +357,11 @@ def _call_gemini_cloud_chat_sync(
             else:
                 continue
             if "HTTP 404" in last_err:
+                if not tried_discovery:
+                    tried_discovery = True
+                    for dm in _discover_available_gemini_models(api_key):
+                        if dm not in models_to_try:
+                            models_to_try.append(dm)
                 break
 
     return {
