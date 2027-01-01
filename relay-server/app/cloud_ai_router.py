@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from app.api_plugins import gather_wave2_plugins_sync
 from app.cloud_doc_generator import generate_cloud_document
 
 ModelTier = Literal["fast", "balanced", "heavy"]
@@ -1163,12 +1164,22 @@ def _call_smart_cloud_chat_sync(
 
     thinking_steps: list[str] = ["Memahami maksud pertanyaan & konteks waktu saat ini"]
 
+    w2_sections, w2_providers, media_cards = gather_wave2_plugins_sync(prompt)
+    for prov in w2_providers:
+        thinking_steps.append(f"TOOL:Menjalankan plugin {prov}")
+
     ext_context, ext_providers = _gather_external_context_sync(
         prompt,
-        use_web_search=use_web_search,
+        use_web_search=use_web_search and (not w2_sections),
     )
     for prov in ext_providers:
         thinking_steps.append(f"TOOL:Mengambil data langsung dari {prov}")
+
+    all_ext_providers = [*w2_providers, *ext_providers]
+    w2_block = (
+        "\n\n[HASIL PLUGIN ZERO-KEY TERVERIFIKASI — GUNAKAN SEBAGAI DATA AKTUAL]\n"
+        + "\n\n".join(w2_sections)
+    ) if w2_sections else ""
 
     sys_text = (
         CLOUD_PERSONA_PROMPTS.get(persona, CLOUD_PERSONA_PROMPTS["jarvis"])
@@ -1181,7 +1192,7 @@ def _call_smart_cloud_chat_sync(
         fmt_label = " & ".join(f.upper() for f in doc_formats)
         sys_text += DOC_GENERATION_INSTRUCTIONS.format(formats_label=fmt_label)
 
-    user_payload_text = f"{prompt}{ext_context}" if ext_context else prompt
+    user_payload_text = f"{prompt}{w2_block}{ext_context}"
     temp = 0.4 if tier == "fast" else 0.25
 
     # Smart Provider Chain to maximize Gemini quota savings:
@@ -1318,9 +1329,10 @@ def _call_smart_cloud_chat_sync(
         "provider": used_provider,
         "model": used_model,
         "execution": "cloud",
-        "search_provider": "+".join(ext_providers),
+        "search_provider": "+".join(all_ext_providers),
         "thinking_steps": thinking_steps,
         "attachments": attachments,
+        "media_cards": media_cards,
     }
 
 
