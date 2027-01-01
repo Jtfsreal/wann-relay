@@ -160,15 +160,45 @@ def fetch_unsplash_photo_sync(prompt: str) -> tuple[str, dict[str, Any] | None]:
     api_key = (os.getenv("UNSPLASH_ACCESS_KEY") or "").strip()
     if not api_key or not _UNSPLASH_RE.search(prompt):
         return "", None
-    q_txt = re.sub(
-        r"(?i)\b(cari|carikan|unsplash|foto|gambar|hd|stok|stock|photo|tentang)\b",
-        "",
+    cleaned = re.sub(
+        r"(?i)\b(cari|carikan|tampilkan|berikan|kasih|tolong|coba|unsplash|foto|gambar|hd|stok|stock|photo|tentang|di|ke|dari|yang|dong|ya|yuk|dong|bagus|keren|indah|pemandangan)\b",
+        " ",
         prompt,
-    ).strip(" ?!.,")
-    if len(q_txt) < 2:
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ?!.,")
+    if len(cleaned) < 2:
         return "", None
+    # Translate common Indonesian landmark nouns to English so Unsplash matches the exact place
+    id_to_en = [
+        (r"(?i)\bair\s+terjun\b", "Waterfall"),
+        (r"(?i)\bgunung\b", "Mount"),
+        (r"(?i)\bpantai\b", "Beach"),
+        (r"(?i)\bdanau\b", "Lake"),
+        (r"(?i)\bpulau\b", "Island"),
+        (r"(?i)\bhutan\b", "Forest"),
+        (r"(?i)\bsungai\b", "River"),
+        (r"(?i)\bkota\b", "City"),
+        (r"(?i)\bmasjid\b", "Mosque"),
+        (r"(?i)\bcandi\b", "Temple"),
+    ]
+    q_en = cleaned
+    for pat, repl in id_to_en:
+        q_en = re.sub(pat, repl, q_en)
+    q_en = re.sub(r"\s+", " ", q_en).strip()
+
+    # Extract specific subject tokens (e.g. "bromo") to verify Unsplash returned the right landmark
+    generic_words = {
+        "mount", "mountain", "beach", "lake", "island", "forest", "river",
+        "city", "mosque", "temple", "waterfall", "indonesia", "jawa", "java",
+        "timur", "barat", "tengah", "utara", "selatan", "sunset", "sunrise",
+    }
+    subject_tokens = [
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9]{3,}", q_en)
+        if tok.lower() not in generic_words
+    ]
     try:
-        q = urllib.parse.urlencode({"query": q_txt[:80], "per_page": 1})
+        q = urllib.parse.urlencode({"query": q_en[:80], "per_page": 8, "order_by": "relevant"})
         data = _get_json(
             f"https://api.unsplash.com/search/photos?{q}",
             headers={"Authorization": f"Client-ID {api_key}"},
@@ -177,13 +207,45 @@ def fetch_unsplash_photo_sync(prompt: str) -> tuple[str, dict[str, Any] | None]:
         results = data.get("results") or []
         if not results:
             return "", None
+
         photo = results[0]
+        if subject_tokens:
+            best_score = -1
+            for cand in results:
+                haystack = " ".join([
+                    str(cand.get("slug") or ""),
+                    str(cand.get("alt_description") or ""),
+                    str(cand.get("description") or ""),
+                ]).lower()
+                score = sum(3 for tok in subject_tokens if tok in haystack)
+                if score > best_score:
+                    best_score = score
+                    photo = cand
+            # If none matched with translated query, retry with pure subject tokens (e.g. "bromo")
+            if best_score <= 0 and len(subject_tokens) >= 1:
+                q_retry = urllib.parse.urlencode({"query": " ".join(subject_tokens)[:80], "per_page": 5})
+                data2 = _get_json(
+                    f"https://api.unsplash.com/search/photos?{q_retry}",
+                    headers={"Authorization": f"Client-ID {api_key}"},
+                    timeout=9,
+                )
+                res2 = data2.get("results") or []
+                for cand in res2:
+                    haystack = " ".join([
+                        str(cand.get("slug") or ""),
+                        str(cand.get("alt_description") or ""),
+                        str(cand.get("description") or ""),
+                    ]).lower()
+                    if any(tok in haystack for tok in subject_tokens):
+                        photo = cand
+                        break
+
         img_url = (photo.get("urls") or {}).get("regular") or ""
         author = (photo.get("user") or {}).get("name") or "Unsplash"
-        desc = photo.get("alt_description") or q_txt
+        desc = photo.get("alt_description") or q_en
         if not img_url:
             return "", None
-        slug = re.sub(r"[^A-Za-z0-9]+", "_", q_txt).strip("_")[:32] or "photo"
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", q_en).strip("_")[:32] or "photo"
         card = {
             "type": "image",
             "title": f"Foto HD: {desc[:44]}",
@@ -191,7 +253,7 @@ def fetch_unsplash_photo_sync(prompt: str) -> tuple[str, dict[str, Any] | None]:
             "image_url": img_url,
             "filename": f"WannFlow_Unsplash_{slug}.jpg",
         }
-        return f"Foto HD Unsplash ditemukan oleh {author}: {desc}", card
+        return f"Foto HD Unsplash ditemukan untuk '{q_en}' oleh {author}: {desc}", card
     except Exception:
         return "", None
 

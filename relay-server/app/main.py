@@ -650,6 +650,79 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             media_type=media_type,
         )
 
+    @application.post("/api/v1/cloud/tts", tags=["cloud_ai"])
+    async def synthesize_cloud_tts(request: Request):
+        """Synthesize natural neural voice MP3 (ElevenLabs if keyed, else free Microsoft Edge Neural TTS)."""
+        import re as _re
+        import urllib.request as _ureq
+        from fastapi.responses import Response
+
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Payload JSON tidak valid.")
+        raw_text = str(body.get("text") or "").strip()
+        if not raw_text:
+            raise HTTPException(status_code=400, detail="Teks TTS kosong.")
+
+        # Strip markdown, code blocks, LaTeX commands, and URLs for natural speech
+        clean = _re.sub(r"```[\s\S]*?```", " kode program ", raw_text)
+        clean = _re.sub(r"\$\$[\s\S]*?\$\$", " rumus matematika ", clean)
+        clean = _re.sub(r"\$[^$\n]{1,120}\$", " rumus ", clean)
+        clean = _re.sub(r"https?://\S+", " tautan ", clean)
+        clean = _re.sub(r"[*_`#>\[\]|~]", " ", clean)
+        clean = _re.sub(r"\s+", " ", clean).strip()[:1200]
+        if not clean:
+            raise HTTPException(status_code=400, detail="Tidak ada teks yang bisa dibacakan.")
+
+        voice = str(body.get("voice") or os.getenv("WANN_TTS_VOICE") or "id-ID-ArdiNeural").strip()
+        rate = str(body.get("rate") or "+4%").strip()
+
+        # 1. Optional ElevenLabs boost if user ever sets ELEVENLABS_API_KEY
+        el_key = (os.getenv("ELEVENLABS_API_KEY") or "").strip()
+        if el_key:
+            try:
+                el_voice = (os.getenv("ELEVENLABS_VOICE_ID") or "pNInz6obpgDQGcFmaJgB").strip()
+                payload = json.dumps({
+                    "text": clean[:800],
+                    "model_id": "eleven_multilingual_v2",
+                    "voice_settings": {"stability": 0.48, "similarity_boost": 0.78},
+                }).encode("utf-8")
+                req = _ureq.Request(
+                    f"https://api.elevenlabs.io/v1/text-to-speech/{el_voice}",
+                    data=payload,
+                    headers={
+                        "xi-api-key": el_key,
+                        "Content-Type": "application/json",
+                        "Accept": "audio/mpeg",
+                    },
+                    method="POST",
+                )
+                def _call_el() -> bytes:
+                    with _ureq.urlopen(req, timeout=14) as resp:
+                        return resp.read()
+                audio_bytes = await asyncio.to_thread(_call_el)
+                if audio_bytes and len(audio_bytes) > 512:
+                    return Response(content=audio_bytes, media_type="audio/mpeg")
+            except Exception:
+                pass
+
+        # 2. Default: Free Microsoft Azure Neural Voice via edge-tts (natural, near-ElevenLabs, 0% GPU)
+        try:
+            import edge_tts
+
+            comm = edge_tts.Communicate(clean, voice=voice, rate=rate)
+            chunks: list[bytes] = []
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    chunks.append(chunk["data"])
+            mp3_bytes = b"".join(chunks)
+            if not mp3_bytes:
+                raise RuntimeError("Empty audio stream")
+            return Response(content=mp3_bytes, media_type="audio/mpeg")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gagal membuat audio neural TTS: {exc}")
+
     # -----------------------------------------------------------------------
     # WebSocket Relay Endpoints
     # -----------------------------------------------------------------------
