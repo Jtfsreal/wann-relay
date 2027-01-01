@@ -678,34 +678,40 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         voice = str(body.get("voice") or os.getenv("WANN_TTS_VOICE") or "id-ID-ArdiNeural").strip()
         rate = str(body.get("rate") or "+4%").strip()
 
-        # 1. Optional ElevenLabs boost if user ever sets ELEVENLABS_API_KEY
+        # 1. Optional ElevenLabs boost if user sets ELEVENLABS_API_KEY (2x credit-saving eleven_flash_v2_5)
         el_key = (os.getenv("ELEVENLABS_API_KEY") or "").strip()
         if el_key:
-            try:
-                el_voice = (os.getenv("ELEVENLABS_VOICE_ID") or "pNInz6obpgDQGcFmaJgB").strip()
-                payload = json.dumps({
-                    "text": clean[:800],
-                    "model_id": "eleven_multilingual_v2",
-                    "voice_settings": {"stability": 0.48, "similarity_boost": 0.78},
-                }).encode("utf-8")
-                req = _ureq.Request(
-                    f"https://api.elevenlabs.io/v1/text-to-speech/{el_voice}",
-                    data=payload,
-                    headers={
-                        "xi-api-key": el_key,
-                        "Content-Type": "application/json",
-                        "Accept": "audio/mpeg",
-                    },
-                    method="POST",
-                )
-                def _call_el() -> bytes:
-                    with _ureq.urlopen(req, timeout=14) as resp:
-                        return resp.read()
-                audio_bytes = await asyncio.to_thread(_call_el)
-                if audio_bytes and len(audio_bytes) > 512:
-                    return Response(content=audio_bytes, media_type="audio/mpeg")
-            except Exception:
-                pass
+            el_model = (os.getenv("ELEVENLABS_MODEL_ID") or "eleven_flash_v2_5").strip()
+            primary_voice = (os.getenv("ELEVENLABS_VOICE_ID") or "pNInz6obpgDQGcFmaJgB").strip()
+            # If a community voice is blocked on Free plan, auto-fallback to built-in male voice Adam
+            voice_candidates = [primary_voice]
+            if primary_voice != "pNInz6obpgDQGcFmaJgB":
+                voice_candidates.append("pNInz6obpgDQGcFmaJgB")
+            payload = json.dumps({
+                "text": clean[:800],
+                "model_id": el_model,
+                "voice_settings": {"stability": 0.48, "similarity_boost": 0.78},
+            }).encode("utf-8")
+            for el_voice in voice_candidates:
+                try:
+                    req = _ureq.Request(
+                        f"https://api.elevenlabs.io/v1/text-to-speech/{el_voice}",
+                        data=payload,
+                        headers={
+                            "xi-api-key": el_key,
+                            "Content-Type": "application/json",
+                            "Accept": "audio/mpeg",
+                        },
+                        method="POST",
+                    )
+                    def _call_el(r=_ureq.Request) -> bytes:
+                        with _ureq.urlopen(req, timeout=14) as resp:
+                            return resp.read()
+                    audio_bytes = await asyncio.to_thread(_call_el)
+                    if audio_bytes and len(audio_bytes) > 512:
+                        return Response(content=audio_bytes, media_type="audio/mpeg")
+                except Exception:
+                    continue
 
         # 2. Default: Free Microsoft Azure Neural Voice via edge-tts (natural, near-ElevenLabs, 0% GPU)
         try:
