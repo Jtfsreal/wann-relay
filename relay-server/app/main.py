@@ -617,14 +617,46 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         connectors = [str(c) for c in raw_connectors if c] if isinstance(raw_connectors, list) else ["web_search"]
         raw_keys = body.get("api_keys")
         api_keys = [str(k) for k in raw_keys if k] if isinstance(raw_keys, list) else []
-        result = await run_cloud_smart_chat(
+
+        from app.workspace_brain import build_brain_context
+
+        memory_enabled = bool(body.get("memory_enabled", True))
+        raw_mems = body.get("memories")
+        client_memories = [str(m) for m in raw_mems if m] if isinstance(raw_mems, list) else []
+        client_project = body.get("project") if isinstance(body.get("project"), dict) else None
+        raw_skills = body.get("skills")
+        client_skills = [s for s in raw_skills if isinstance(s, dict)] if isinstance(raw_skills, list) else []
+
+        brain = build_brain_context(
+            device_id=claims.device_id,
             prompt=prompt,
+            memory_enabled=memory_enabled,
+            client_memories=client_memories,
+            client_project=client_project,
+            client_skills=client_skills,
+        )
+        base_gem = str(body.get("custom_gem") or "").strip()
+        combined_gem = "\n\n".join(x for x in [base_gem, brain["extra_context"]] if x).strip()
+
+        result = await run_cloud_smart_chat(
+            prompt=brain["clean_prompt"] or prompt,
             history=history,
             connectors=connectors,
             persona=str(body.get("persona") or "jarvis"),
-            custom_gem=str(body.get("custom_gem") or ""),
+            custom_gem=combined_gem,
             api_keys=api_keys,
         )
+        if brain["thinking_notes"]:
+            existing_steps = result.get("thinking_steps")
+            if isinstance(existing_steps, list):
+                result["thinking_steps"] = list(brain["thinking_notes"]) + existing_steps
+            else:
+                result["thinking_steps"] = list(brain["thinking_notes"])
+        if brain["matched_skill"]:
+            result["matched_skill"] = brain["matched_skill"]
+        if brain["saved_memory"]:
+            result["saved_memory"] = brain["saved_memory"]
+
         if result.get("ok") and not result.get("requires_local") and result.get("reply"):
             await supabase_sync.record_chat_turn(
                 device_id=claims.device_id,
@@ -634,6 +666,84 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 model_used=str(result.get("model") or ""),
             )
         return JSONResponse(result)
+
+    @application.get("/api/v1/cloud/brain", tags=["cloud_ai"])
+    async def get_workspace_brain(authorization: str | None = Header(default=None)) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import list_memories, list_projects, list_skills
+
+        return JSONResponse({
+            "ok": True,
+            "memories": list_memories(claims.device_id),
+            "projects": list_projects(claims.device_id),
+            "skills": list_skills(claims.device_id),
+        })
+
+    @application.post("/api/v1/cloud/memories", tags=["cloud_ai"])
+    async def create_cloud_memory(
+        authorization: str | None = Header(default=None),
+        body: dict = Body(...),
+    ) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import add_memory
+
+        content = str(body.get("content") or "").strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="Isi memori tidak boleh kosong.")
+        item = add_memory(claims.device_id, content, category=str(body.get("category") or "general"))
+        return JSONResponse({"ok": True, "memory": item})
+
+    @application.delete("/api/v1/cloud/memories/{memory_id}", tags=["cloud_ai"])
+    async def remove_cloud_memory(
+        memory_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import delete_memory
+
+        return JSONResponse({"ok": delete_memory(claims.device_id, memory_id)})
+
+    @application.post("/api/v1/cloud/projects", tags=["cloud_ai"])
+    async def save_cloud_project(
+        authorization: str | None = Header(default=None),
+        body: dict = Body(...),
+    ) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import upsert_project
+
+        project = upsert_project(claims.device_id, body)
+        return JSONResponse({"ok": True, "project": project})
+
+    @application.delete("/api/v1/cloud/projects/{project_id}", tags=["cloud_ai"])
+    async def remove_cloud_project(
+        project_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import delete_project
+
+        return JSONResponse({"ok": delete_project(claims.device_id, project_id)})
+
+    @application.post("/api/v1/cloud/skills", tags=["cloud_ai"])
+    async def save_cloud_skill(
+        authorization: str | None = Header(default=None),
+        body: dict = Body(...),
+    ) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import upsert_skill
+
+        skill = upsert_skill(claims.device_id, body)
+        return JSONResponse({"ok": True, "skill": skill})
+
+    @application.delete("/api/v1/cloud/skills/{skill_id}", tags=["cloud_ai"])
+    async def remove_cloud_skill(
+        skill_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        claims = _require_mobile_claims(authorization)
+        from app.workspace_brain import delete_skill
+
+        return JSONResponse({"ok": delete_skill(claims.device_id, skill_id)})
 
     @application.get("/api/v1/cloud/docs/{doc_id}/download", tags=["cloud_ai"])
     async def download_cloud_document(doc_id: str):
