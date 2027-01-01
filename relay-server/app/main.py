@@ -42,6 +42,8 @@ from app.security import (
     TokenClaims,
     TokenVerificationError,
     configure_privacy_logger,
+    create_jwt_token,
+    generate_device_id,
     verify_jwt_token,
 )
 from app.cloud_ai_router import run_cloud_smart_chat
@@ -428,6 +430,31 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Jadwal tidak ditemukan.")
         await supabase_sync.upsert_schedule(updated)
         return JSONResponse({"schedule": updated})
+
+    # -----------------------------------------------------------------------
+    # Standalone Cloud-Hybrid Session (No Laptop / PowerShell Required)
+    # -----------------------------------------------------------------------
+
+    @application.post("/api/v1/cloud/session", tags=["cloud_ai"])
+    async def create_cloud_session(
+        body: dict | None = Body(default=None),
+    ) -> JSONResponse:
+        """Issue a signed mobile JWT for 24/7 Cloud-Hybrid mode without Laptop Agent."""
+        req_device = str((body or {}).get("device_id") or "").strip()
+        device_id = req_device if req_device.startswith("cloud_") else f"cloud_{generate_device_id()}"
+        token, _jti = create_jwt_token(
+            sub="mobile",
+            device_id=device_id,
+            settings=settings,
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "device_id": device_id,
+                "mobile_token": token,
+                "mode": "cloud_hybrid",
+            }
+        )
 
     # -----------------------------------------------------------------------
     # Cloud-First Hybrid Chat with Smart Model Router (0% Laptop CPU/RAM)
